@@ -32,13 +32,11 @@ var htmlPage string
 // ---------- 全局状态 ----------
 
 var (
-	rootDir     string
-	port        int
-	minSize     int64
-	videos      []Video
-	videosMu    sync.RWMutex
-	whitelist   map[string]string
-	whitelistMu sync.RWMutex
+	rootDir  string
+	port     int
+	minSize  int64
+	videos   []Video
+	videosMu sync.RWMutex
 
 	storyboards     map[string]*Storyboard
 	storyboardsMu   sync.RWMutex
@@ -116,9 +114,10 @@ func isVideoExt(ext string) bool {
 
 // ---------- 扫描 ----------
 
-func scanVideos() {
-	whitelist = make(map[string]string)
-	filepath.Walk(rootDir, func(p string, info os.FileInfo, err error) error {
+// scanVideos 只负责构建列表，不碰全局状态，供启动和刷新共用。
+func scanVideos() ([]Video, error) {
+	var result []Video
+	err := filepath.Walk(rootDir, func(p string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
 			return nil
 		}
@@ -137,23 +136,25 @@ func scanVideos() {
 		ext := filepath.Ext(base)
 		baseNoExt := strings.TrimSuffix(base, ext)
 
-		videos = append(videos, Video{
+		result = append(result, Video{
 			RelPath:  rel,
 			AbsPath:  p,
 			Size:     info.Size(),
 			BaseName: baseNoExt,
 			Ext:      ext,
 		})
-		whitelist[rel] = p
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
 
-	sort.Slice(videos, func(i, j int) bool {
-		return videos[i].RelPath < videos[j].RelPath
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].RelPath < result[j].RelPath
 	})
 
 	nameCount := map[string]int{}
-	for _, v := range videos {
+	for _, v := range result {
 		nameCount[v.BaseName]++
 	}
 	for name, cnt := range nameCount {
@@ -161,6 +162,18 @@ func scanVideos() {
 			logMsg(fmt.Sprintf("重复文件名告警: %s (%d 次)", name, cnt))
 		}
 	}
+	return result, nil
+}
+
+// findVideoLocked 需要在持有 videosMu（读或写锁）时调用。
+// 用 videos 作为唯一真相，取代旧的 whitelist 映射。
+func findVideoLocked(relPath string) (Video, bool) {
+	for _, v := range videos {
+		if v.RelPath == relPath {
+			return v, true
+		}
+	}
+	return Video{}, false
 }
 
 // ---------- 故事板缓存加载 ----------
@@ -200,16 +213,18 @@ func ensureSubDir(rootDir, subName string) (string, error) {
 	}
 }
 
-// 修改点：加 mtime 判定（1 秒容差），缓存过期则重新入队
-func loadStoryboardCache() {
+// loadStoryboardCache 接收一份视频列表，按 mtime（1 秒容差）判定缓存。
+// 对未命中/过期的条目投递到队列，由 worker 重新生成。
+// 写内存 map 时做一次存在性判断，避免覆盖 worker 正在进行中的条目。
+func loadStoryboardCache(vids []Video) {
 	cacheDir, err := ensureSubDir(rootDir, "storyboard")
 	if err != nil {
 		logMsg(fmt.Sprintf("创建故事版缓存目录失败: %v", err))
 		return
 	}
 
-	for i := range videos {
-		v := &videos[i]
+	for i := range vids {
+		v := &vids[i]
 		cachePath := filepath.Join(cacheDir, "storyboard_"+v.BaseName+".jpg")
 
 		cacheInfo, err := os.Stat(cachePath)
@@ -235,7 +250,9 @@ func loadStoryboardCache() {
 			continue
 		}
 		storyboardsMu.Lock()
-		storyboards[v.RelPath] = &Storyboard{Data: data}
+		if _, exists := storyboards[v.RelPath]; !exists {
+			storyboards[v.RelPath] = &Storyboard{Data: data}
+		}
 		storyboardsMu.Unlock()
 		logMsg("故事板缓存命中: " + v.RelPath)
 	}
@@ -253,7 +270,6 @@ const (
 )
 
 // generateStoryboard 对 25 个时间点分别做输入 seek 快速截图, 再用标准库拼成 5x5 故事版
-// 原始方案需要解码整个视频并丢弃大部分结果, 现在只需要几十次快速定位并截图, 大幅提升了故事版生成速度
 func generateStoryboard(v *Video) ([]byte, error) {
 	dur, err := getDuration(v.AbsPath)
 	if err != nil {
@@ -371,7 +387,7 @@ func storyboardWorker() {
 		cachePath := filepath.Join(cacheDir, "storyboard_"+v.BaseName+".jpg")
 		if err != nil {
 			fmt.Printf("%s 故事板生成失败: %s: %v\n", time.Now().Format("15:04:05"), relPath, err)
-			// 修改点：生成失败时删除旧缓存，强制下次启动重建
+			// 生成失败时删除旧缓存，强制下次启动重建
 			if rmErr := os.Remove(cachePath); rmErr == nil {
 				logMsg("已删除过期故事板缓存: " + cachePath)
 			}
@@ -402,14 +418,14 @@ func handleVideos(w http.ResponseWriter, r *http.Request) {
 
 func handleDuration(w http.ResponseWriter, r *http.Request) {
 	relPath := r.URL.Query().Get("path")
-	whitelistMu.RLock()
-	absPath, ok := whitelist[relPath]
-	whitelistMu.RUnlock()
+	videosMu.RLock()
+	v, ok := findVideoLocked(relPath)
+	videosMu.RUnlock()
 	if !ok {
 		http.Error(w, "not found", 404)
 		return
 	}
-	dur, err := getDuration(absPath)
+	dur, err := getDuration(v.AbsPath)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -425,9 +441,9 @@ func handleScreenshot(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid t", 400)
 		return
 	}
-	whitelistMu.RLock()
-	absPath, ok := whitelist[relPath]
-	whitelistMu.RUnlock()
+	videosMu.RLock()
+	v, ok := findVideoLocked(relPath)
+	videosMu.RUnlock()
 	if !ok {
 		http.Error(w, "not found", 404)
 		return
@@ -439,7 +455,7 @@ func handleScreenshot(w http.ResponseWriter, r *http.Request) {
 	out, stderr, err := runFFmpeg(30*time.Second,
 		"-hide_banner",
 		"-ss", fmt.Sprintf("%.3f", t),
-		"-i", absPath,
+		"-i", v.AbsPath,
 		"-frames:v", "1",
 		"-f", "mjpeg",
 		"-")
@@ -469,7 +485,7 @@ func handleStoryboard(w http.ResponseWriter, r *http.Request) {
 	w.Write(sb.Data)
 }
 
-// 新增：精灵图（10 帧 = 10 秒内容，5x2 拼图，单帧 960 宽）
+// 精灵图（10 帧，每格 2 秒 = 覆盖 20 秒内容，5x2 拼图，单帧 960 宽）
 func handleSprite(w http.ResponseWriter, r *http.Request) {
 	relPath := r.URL.Query().Get("path")
 	startT, err := strconv.ParseFloat(r.URL.Query().Get("t"), 64)
@@ -477,20 +493,20 @@ func handleSprite(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid t", 400)
 		return
 	}
-	whitelistMu.RLock()
-	absPath, ok := whitelist[relPath]
-	whitelistMu.RUnlock()
+	videosMu.RLock()
+	v, ok := findVideoLocked(relPath)
+	videosMu.RUnlock()
 	if !ok {
 		http.Error(w, "not found", 404)
 		return
 	}
 
-	vf := "fps=1,scale=960:-2,tile=5x2"
+	vf := "fps=1/2,scale=960:-2,tile=5x2"
 	out, stderr, err := runFFmpeg(2*time.Minute,
 		"-hide_banner",
 		"-ss", fmt.Sprintf("%.3f", startT),
-		"-t", "10",
-		"-i", absPath,
+		"-t", "20",
+		"-i", v.AbsPath,
 		"-vf", vf,
 		"-frames:v", "1",
 		"-f", "mjpeg",
@@ -522,33 +538,20 @@ func handleClip(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "end must > start", 400)
 		return
 	}
-	whitelistMu.RLock()
-	absPath, ok := whitelist[req.Path]
-	whitelistMu.RUnlock()
+	videosMu.RLock()
+	v, ok := findVideoLocked(req.Path)
+	videosMu.RUnlock()
 	if !ok {
 		http.Error(w, "not found", 404)
 		return
 	}
+	absPath := v.AbsPath
 
 	if !clipMu.TryLock() {
 		http.Error(w, "clip in progress", http.StatusConflict)
 		return
 	}
 	defer clipMu.Unlock()
-
-	videosMu.RLock()
-	var v *Video
-	for i := range videos {
-		if videos[i].RelPath == req.Path {
-			v = &videos[i]
-			break
-		}
-	}
-	videosMu.RUnlock()
-	if v == nil {
-		http.Error(w, "not found", 404)
-		return
-	}
 
 	matches, _ := filepath.Glob(filepath.Join(rootDir, v.BaseName+"_clip_*"+v.Ext))
 	maxN := 0
@@ -595,31 +598,27 @@ func handleDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 400)
 		return
 	}
-	whitelistMu.Lock()
-	absPath, ok := whitelist[req.Path]
-	if ok {
-		delete(whitelist, req.Path)
-	}
-	whitelistMu.Unlock()
-	if !ok {
-		http.Error(w, "not found", 404)
-		return
-	}
 
 	videosMu.Lock()
+	idx := -1
 	for i, v := range videos {
 		if v.RelPath == req.Path {
-			videos = append(videos[:i], videos[i+1:]...)
+			idx = i
 			break
 		}
 	}
+	if idx < 0 {
+		videosMu.Unlock()
+		http.Error(w, "not found", 404)
+		return
+	}
+	v := videos[idx]
+	videos = append(videos[:idx], videos[idx+1:]...)
 	videosMu.Unlock()
 
-	os.Remove(absPath)
-	base := filepath.Base(req.Path)
-	ext := filepath.Ext(base)
-	baseNoExt := strings.TrimSuffix(base, ext)
-	os.Remove(filepath.Join(rootDir, "storyboard_"+baseNoExt+".jpg"))
+	os.Remove(v.AbsPath)
+	// 故事板缓存位于 rootDir/storyboard/ 子目录（修正旧版路径 bug）
+	os.Remove(filepath.Join(rootDir, "storyboard", "storyboard_"+v.BaseName+".jpg"))
 
 	storyboardsMu.Lock()
 	delete(storyboards, req.Path)
@@ -629,19 +628,42 @@ func handleDelete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-func handleDownload(w http.ResponseWriter, r *http.Request) {
-	relPath := strings.TrimPrefix(r.URL.Path, "/download/")
-	whitelistMu.RLock()
-	absPath, ok := whitelist[relPath]
-	whitelistMu.RUnlock()
-	if !ok {
-		http.NotFound(w, r)
+// handleRefresh 重新扫描根目录，整体替换 videos，并重新走故事板判定。
+func handleRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", 405)
 		return
 	}
-	fname := filepath.Base(relPath)
-	w.Header().Set("Content-Disposition", "attachment; filename=\""+fname+"\"")
-	http.ServeFile(w, r, absPath)
-	logMsg("下载: " + relPath)
+
+	newVideos, err := scanVideos()
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+
+	// 先构建完再整体替换，扫描期间不阻塞 /api/videos
+	videosMu.Lock()
+	videos = newVideos
+	videosMu.Unlock()
+
+	// 清理内存中已不存在视频的故事板条目（磁盘文件保留，由 mtime 判定）
+	valid := make(map[string]struct{}, len(newVideos))
+	for _, v := range newVideos {
+		valid[v.RelPath] = struct{}{}
+	}
+	storyboardsMu.Lock()
+	for k := range storyboards {
+		if _, ok := valid[k]; !ok {
+			delete(storyboards, k)
+		}
+	}
+	storyboardsMu.Unlock()
+
+	// 后台重新走一遍缓存判定，避免队列满时阻塞响应
+	go loadStoryboardCache(newVideos)
+
+	logMsg(fmt.Sprintf("刷新完成，共 %d 个视频", len(newVideos)))
+	json.NewEncoder(w).Encode(newVideos)
 }
 
 // ---------- 主函数 ----------
@@ -663,23 +685,27 @@ func main() {
 	storyboards = make(map[string]*Storyboard)
 	storyboardQueue = make(chan string, 100)
 
-	scanVideos()
+	vids, err := scanVideos()
+	if err != nil {
+		log.Fatal(err)
+	}
+	videos = vids
 	logMsg(fmt.Sprintf("启动完成，共 %d 个视频，根目录: %s", len(videos), rootDir))
 
-	for i := 0; i < storyboardWorkers; i++ {
+	for range storyboardWorkers {
 		go storyboardWorker()
 	}
 
-	loadStoryboardCache()
+	loadStoryboardCache(videos)
 
 	http.HandleFunc("/api/videos", handleVideos)
 	http.HandleFunc("/api/duration", handleDuration)
 	http.HandleFunc("/api/screenshot", handleScreenshot)
 	http.HandleFunc("/api/storyboard", handleStoryboard)
-	http.HandleFunc("/api/sprite", handleSprite) // 新增
+	http.HandleFunc("/api/sprite", handleSprite)
 	http.HandleFunc("/api/clip", handleClip)
 	http.HandleFunc("/api/delete", handleDelete)
-	http.HandleFunc("/download/", handleDownload)
+	http.HandleFunc("/api/refresh", handleRefresh)
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)

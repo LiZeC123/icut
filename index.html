@@ -35,15 +35,45 @@
             overflow: hidden;
         }
 
-        #sidebar h2 {
+        .sidebar-head {
+            flex: 0 0 auto;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0 12px 0 20px;
+            border-bottom: 1px solid #333338;
+        }
+
+        .sidebar-head h2 {
             margin: 0;
-            padding: 18px 20px;
+            padding: 18px 0;
             font-size: 14px;
             font-weight: 600;
             letter-spacing: 0.5px;
             text-transform: uppercase;
             color: #8a8a92;
-            border-bottom: 1px solid #333338;
+        }
+
+        #refreshBtn {
+            background: none;
+            border: none;
+            color: #8a8a92;
+            cursor: pointer;
+            font-size: 16px;
+            padding: 6px 8px;
+            border-radius: 4px;
+            line-height: 1;
+            transition: background 0.1s, color 0.1s;
+        }
+
+        #refreshBtn:hover:not(:disabled) {
+            background: #3a3a42;
+            color: #fff;
+        }
+
+        #refreshBtn:disabled {
+            opacity: 0.4;
+            cursor: not-allowed;
         }
 
         #fileList {
@@ -433,7 +463,10 @@
 
 <body>
     <div id="sidebar">
-        <h2>文件列表</h2>
+        <div class="sidebar-head">
+            <h2>文件列表</h2>
+            <button id="refreshBtn" title="重新扫描">⟳</button>
+        </div>
         <div id="fileList"></div>
     </div>
     <div id="main">
@@ -494,7 +527,8 @@
 
     <script>
         /* ===== 常量 ===== */
-        const SPRITE_SIZE = 10;
+        // 一段 sprite = 10 格 × 2 秒 = 20 秒；播放每秒推进 2 秒（2 倍速）
+        const SPRITE_SIZE = 20;
         const SPRITE_COLS = 5;
         const SPRITE_ROWS = 2;
         const SPRITE_CACHE_MAX = 10;
@@ -549,9 +583,6 @@
                 '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
             }[c]));
         }
-        function strictEncodePath(p) {
-            return p.split('/').map(seg => encodeURIComponent(seg).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase())).join('/');
-        }
         function waitShort(ms) { return new Promise(r => setTimeout(r, ms)); }
 
         function switchTab(name) {
@@ -588,16 +619,11 @@
                     '</div>' +
                     '<span class="size">' + formatSize(v.size) + '</span>' +
                     '<span class="actions">' +
-                    '<button class="copyBtn" title="复制下载链接">⧉</button>' +
                     '<button class="delBtn" title="删除文件">✕</button>' +
                     '</span>';
                 div.addEventListener('click', (e) => {
                     if (e.target.closest('.actions')) return;
                     selectFile(v);
-                });
-                div.querySelector('.copyBtn').addEventListener('click', (e) => {
-                    e.stopPropagation();
-                    copyLink(v.relPath, e.target);
                 });
                 div.querySelector('.delBtn').addEventListener('click', (e) => {
                     e.stopPropagation();
@@ -643,6 +669,27 @@
             state.spriteCache.clear();
             state.spriteCacheOrder = [];
             state.spriteInflight.clear();
+        }
+
+        // 把当前界面重置为"未选择文件"状态（删除当前文件 / 刷新后丢失当前文件时复用）
+        function resetToEmpty() {
+            state.current = null;
+            state.playSeq++;
+            state.storyboardSeq++;
+            state.screenshotSeq++;
+            if (state.pollTimer) { clearTimeout(state.pollTimer); state.pollTimer = null; }
+            if (state.screenshotTimer) { clearTimeout(state.screenshotTimer); state.screenshotTimer = null; }
+            if (state.screenshotAbort) { state.screenshotAbort.abort(); state.screenshotAbort = null; }
+            clearSprites();
+            resetPreviewAll();
+            $('storyboardImg').removeAttribute('src');
+            showStoryboardPlaceholder('未选择文件');
+            $('title').textContent = '未选择文件';
+            $('timeInfo').textContent = '--:--:-- / --:--:--';
+            $('progress').value = 0;
+            $('progress').disabled = true;
+            $('clipTimes').textContent = '起始点：— | 结束点：— | 时长：—';
+            enableControls(false);
         }
 
         /* ---------- 选中文件 ---------- */
@@ -913,18 +960,18 @@
             if (!state.current || state.playing) return;
             switchTab('preview');
 
-            const t0 = Math.floor(state.currentT / SPRITE_SIZE) * SPRITE_SIZE;
-            if (!state.spriteCache.has(t0)) {
+            const initialT0 = Math.floor(state.currentT / SPRITE_SIZE) * SPRITE_SIZE;
+            if (!state.spriteCache.has(initialT0)) {
                 $('status').textContent = '准备播放...';
                 try {
-                    await ensureSprite(t0);
+                    await ensureSprite(initialT0);
                 } catch (e) {
                     if (state.current) $('status').textContent = '准备播放失败: ' + (e.message || e);
                     return;
                 }
                 if (!state.current) return;
                 const newT0 = Math.floor(state.currentT / SPRITE_SIZE) * SPRITE_SIZE;
-                if (newT0 !== t0) return play();
+                if (newT0 !== initialT0) return play();
             }
 
             // 作废进行中的 screenshot 请求及其 onload 切模式动作，避免打断播放
@@ -932,7 +979,6 @@
             if (state.screenshotTimer) { clearTimeout(state.screenshotTimer); state.screenshotTimer = null; }
             state.screenshotSeq++;
 
-            // 切到 sprite 模式
             $('previewContainer').classList.add('sprite-mode');
 
             state.playing = true;
@@ -943,10 +989,13 @@
             $('stopBtn').disabled = false;
             $('status').textContent = '播放中...';
 
+            // pendingT：下一帧要显示的时间；currentT：始终等于"最后已显示帧的起始时间"
+            let pendingT = state.currentT;
+
             try {
                 while (state.playing && seq === state.playSeq) {
-                    if (state.currentT >= state.duration) break;
-                    const curT0 = Math.floor(state.currentT / SPRITE_SIZE) * SPRITE_SIZE;
+                    if (pendingT >= state.duration) break;
+                    const curT0 = Math.floor(pendingT / SPRITE_SIZE) * SPRITE_SIZE;
                     let sprite = state.spriteCache.get(curT0);
                     if (!sprite) {
                         try {
@@ -958,13 +1007,19 @@
                         if (!state.playing || seq !== state.playSeq) break;
                         if (!sprite) { await waitShort(200); continue; }
                     }
-                    const idx = Math.min(Math.round(state.currentT) - curT0, SPRITE_SIZE - 1);
-                    showSpriteFrame(sprite, idx);
-                    $('timeInfo').textContent = formatTime(state.currentT) + ' / ' + formatTime(state.duration);
-                    $('progress').value = state.currentT;
-                    state.currentT += 1;
 
-                    // 预取后续时间片
+                    // ceil：奇数偏移时向前对齐到下一格（向后跳动改为向前跳动）
+                    // 偶数偏移时 ceil == floor，第二帧起行为与原来完全一致
+                    const idx = Math.min(Math.ceil((pendingT - curT0) / 2), SPRITE_SIZE - 1);
+                    const shownT = curT0 + 2 * idx;
+
+                    // 先同步 currentT，再显示，保证任何时刻 currentT == 画面对应时刻
+                    state.currentT = shownT;
+                    showSpriteFrame(sprite, idx);
+                    $('timeInfo').textContent = formatTime(shownT) + ' / ' + formatTime(state.duration);
+                    $('progress').value = shownT;
+
+                    // 预取后续时间片（每片 20 秒，提前 2 片 = 40 秒）
                     for (let k = 1; k <= PREFETCH_AHEAD; k++) {
                         ensureSprite(curT0 + SPRITE_SIZE * k).catch(() => { });
                     }
@@ -974,6 +1029,9 @@
                     while (state.playing && seq === state.playSeq && Date.now() < end) {
                         await waitShort(Math.min(100, end - Date.now()));
                     }
+
+                    // 推进到"下一帧时间"；shownT 是偶数偏移，pendingT 也保持偶数偏移
+                    pendingT = shownT + 2;
                 }
             } finally {
                 if (seq === state.playSeq) stopPlay();
@@ -1002,24 +1060,6 @@
             $('cutBtn').disabled = !(state.clipStart != null && state.clipEnd != null && state.clipEnd > state.clipStart) || state.busy || state.playing;
         }
 
-        async function copyLink(relPath, btn) {
-            const url = window.location.origin + '/download/' + strictEncodePath(relPath);
-            try {
-                await navigator.clipboard.writeText(url);
-                btn.textContent = '✓';
-                setTimeout(() => btn.textContent = '⧉', 1000);
-            } catch (e) {
-                const ta = document.createElement('textarea');
-                ta.value = url;
-                document.body.appendChild(ta);
-                ta.select();
-                document.execCommand('copy');
-                document.body.removeChild(ta);
-                btn.textContent = '✓';
-                setTimeout(() => btn.textContent = '⧉', 1000);
-            }
-        }
-
         async function deleteFile(relPath) {
             if (state.busy || state.playing) return;
             if (!confirm('确定删除文件 ' + relPath + ' ？')) return;
@@ -1033,22 +1073,7 @@
                 });
                 if (!res.ok) throw new Error(await res.text());
                 if (state.current && state.current.relPath === relPath) {
-                    state.current = null;
-                    state.playSeq++;
-                    state.storyboardSeq++;
-                    state.screenshotSeq++;
-                    if (state.pollTimer) { clearTimeout(state.pollTimer); state.pollTimer = null; }
-                    if (state.screenshotTimer) { clearTimeout(state.screenshotTimer); state.screenshotTimer = null; }
-                    if (state.screenshotAbort) { state.screenshotAbort.abort(); state.screenshotAbort = null; }
-                    clearSprites();
-                    resetPreviewAll();
-                    $('storyboardImg').removeAttribute('src');
-                    showStoryboardPlaceholder('未选择文件');
-                    $('title').textContent = '未选择文件';
-                    $('timeInfo').textContent = '--:--:-- / --:--:--';
-                    $('progress').value = 0;
-                    $('clipTimes').textContent = '起始点：— | 结束点：— | 时长：—';
-                    enableControls(false);
+                    resetToEmpty();
                 }
                 await loadVideos();
             } catch (e) {
@@ -1056,6 +1081,35 @@
             } finally {
                 state.busy = false;
                 $('loading').classList.remove('show');
+            }
+        }
+
+        // 重新扫描后端文件列表，并重新走故事板判定
+        async function refreshAll() {
+            if (state.busy || state.playing) return;
+            state.busy = true;
+            $('loading').classList.add('show');
+            $('refreshBtn').disabled = true;
+            try {
+                const res = await fetch('/api/refresh', { method: 'POST' });
+                if (!res.ok) throw new Error(await res.text());
+                state.videos = await res.json();
+
+                if (state.current && !state.videos.some(v => v.relPath === state.current.relPath)) {
+                    // 当前文件已不在列表中：重置为未选择
+                    resetToEmpty();
+                } else if (state.current) {
+                    // 仍在列表：保持选中，重新拉一次故事板（拿到刷新后的缓存结果）
+                    loadStoryboard(state.current.relPath, ++state.storyboardSeq);
+                }
+                renderFileList();
+                $('status').textContent = '刷新完成，共 ' + state.videos.length + ' 个视频';
+            } catch (e) {
+                $('status').textContent = '刷新失败: ' + e.message;
+            } finally {
+                state.busy = false;
+                $('loading').classList.remove('show');
+                $('refreshBtn').disabled = false;
             }
         }
 
@@ -1070,6 +1124,8 @@
             document.querySelectorAll('#tabs .tab').forEach(t => {
                 t.addEventListener('click', () => switchTab(t.dataset.tab));
             });
+
+            $('refreshBtn').addEventListener('click', refreshAll);
 
             $('playBtn').addEventListener('click', play);
             $('stopBtn').addEventListener('click', stopPlay);
@@ -1115,6 +1171,7 @@
                 if (state.busy || state.playing) return;
                 state.busy = true;
                 $('loading').classList.add('show');
+                let success = false;
                 try {
                     const res = await fetch('/api/clip', {
                         method: 'POST',
@@ -1124,11 +1181,16 @@
                     if (!res.ok) throw new Error(await res.text());
                     const data = await res.json();
                     $('status').textContent = '切割成功: ' + data.output;
+                    success = true;
                 } catch (e) {
                     $('status').textContent = '切割失败: ' + e.message;
                 } finally {
                     state.busy = false;
                     $('loading').classList.remove('show');
+                }
+                // 切割成功后自动刷新列表（此时 busy 已复位，refreshAll 可正常执行）
+                if (success) {
+                    await refreshAll();
                 }
             });
 
@@ -1139,7 +1201,7 @@
                 const t0 = Math.floor(state.currentT / SPRITE_SIZE) * SPRITE_SIZE;
                 const sprite = state.spriteCache.get(t0);
                 if (!sprite) return;
-                const idx = Math.min(Math.round(state.currentT) - t0, SPRITE_SIZE - 1);
+                const idx = Math.min(Math.ceil((state.currentT - t0) / 2), SPRITE_SIZE - 1);
                 showSpriteFrame(sprite, idx);
             });
         });
